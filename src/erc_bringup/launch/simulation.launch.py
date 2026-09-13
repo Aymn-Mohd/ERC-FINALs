@@ -75,6 +75,9 @@ def generate_launch_description():
     with open(urdf_path, 'r') as f:
         robot_description = f.read()
 
+    grasp_fix_wanted = (
+        os.environ.get('ERC_GRASP_FIX', '').lower() in ('1', 'true', 'yes'))
+
     # ── Gazebo Harmonic ──
     # GUI when headless:=false (default), server-only when headless:=true.
     # Headless mode: unset DISPLAY to force ogre2 onto the surfaceless EGL path
@@ -222,6 +225,14 @@ def generate_launch_description():
              output='screen'),
     ])
 
+    # Simulation-only support for the passive mimic-joint gripper. It is opt-in
+    # and deliberately launched from bringup, not from the competition solution.
+    grasp_fix = TimerAction(period=3.0, actions=([
+        Node(package='erc_bringup', executable='sim_grasp_fix.py',
+             parameters=[{'use_sim_time': True}],
+             output='screen'),
+    ] if grasp_fix_wanted else []))
+
     # ── Book colour substitution ──
     book_sdf_path = os.path.join(arena_dir, 'models', 'book', 'sdf', 'erc_book.sdf')
     with open(book_sdf_path, 'r') as f:
@@ -329,5 +340,5 @@ def generate_launch_description():
                                           '/head_front_camera/depth/points)'),
         gazebo_gui, gazebo_headless,
         rsp, bridge, head_camera_bridge, contact_bridge, spawn_tiago_pro, controllers, gripper_clamp,
-        spawn_books, spawn_number_markers, *depth_cloud_actions,
+        grasp_fix, spawn_books, spawn_number_markers, *depth_cloud_actions,
     ])
