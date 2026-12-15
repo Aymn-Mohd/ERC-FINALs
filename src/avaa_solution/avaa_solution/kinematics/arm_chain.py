@@ -19,21 +19,13 @@ No ROS dependency, so it is unit-testable without a simulator.
 from __future__ import annotations
 
 import math
-import os
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
 import numpy as np
 
-# Prefer the path inside the competition image; fall back to the vendored copy in this
-# repo so kinematics unit tests can run on a host that is not the Docker workspace.
-_IMAGE_URDF = "/opt/erc_ws/src/erc_description/urdf/tiago_pro.urdf"
-_REPO_URDF = os.path.abspath(os.path.join(
-    os.path.dirname(__file__), "..", "..", "..",
-    "erc_description", "urdf", "tiago_pro.urdf",
-))
-DEFAULT_URDF = _IMAGE_URDF if os.path.exists(_IMAGE_URDF) else _REPO_URDF
+DEFAULT_URDF = "/opt/erc_ws/src/erc_description/urdf/tiago_pro.urdf"
 ROOT_LINK = "base_link"
 TIP_LINK = "gripper_left_grasping_link"
 
@@ -293,8 +285,7 @@ class ArmChain:
            approach: Optional[Sequence[float]] = None,
            closing: Optional[Sequence[float]] = None,
            orientation_tolerance: float = 0.26,
-           prefer=None, pin: Optional[dict] = None,
-           max_restarts: Optional[int] = None) -> Optional[List[float]]:
+           prefer=None, pin: Optional[dict] = None) -> Optional[List[float]]:
         """Joint values placing the gripper at target (x, y, z) in base_link.
 
         With approach and closing left out this solves position only, which is
@@ -397,9 +388,7 @@ class ArmChain:
         # narrows the basin, so allow more attempts when orientation matters. When the
         # caller wants to choose between postures, keep going to collect several rather
         # than stopping at the first that reaches.
-        restarts = (max_restarts if max_restarts is not None else
-                    (40 if prefer is not None else (20 if want_orientation else 6)))
-        for attempt in range(max(1, restarts)):
+        for attempt in range(40 if prefer is not None else (20 if want_orientation else 6)):
             start = seed if attempt == 0 else [
                 np.random.uniform(lo, hi) for lo, hi in zip(lower, upper)
             ]

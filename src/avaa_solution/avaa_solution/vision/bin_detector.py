@@ -20,7 +20,7 @@ Still not independently measured against the sim at range; if search keeps missi
 bin, this is the first number to revisit, with real frames rather than another guess.
 """
 
-from typing import Optional
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -62,6 +62,19 @@ def is_looking_at_bin(
 
 def find_bin_centre_x(frame: np.ndarray, min_area: float = MIN_AREA) -> Optional[float]:
     """Pixel x-coordinate of the largest red blob's centre, for centring the base on it."""
+    bbox = find_bin_bbox(frame, min_area)
+    if bbox is None:
+        return None
+    x, _, w, _ = bbox
+    return x + w / 2.0
+
+
+def find_bin_bbox(
+    frame: np.ndarray,
+    min_area: float = MIN_AREA,
+    max_aspect_h_over_w: float = MAX_ASPECT_H_OVER_W,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Bounding box of the largest wide red bin candidate."""
     mask = _red_mask(frame)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
@@ -70,4 +83,6 @@ def find_bin_centre_x(frame: np.ndarray, min_area: float = MIN_AREA) -> Optional
     if cv2.contourArea(largest) < min_area:
         return None
     x, y, w, h = cv2.boundingRect(largest)
-    return x + w / 2.0
+    if w <= 0 or h / float(w) > max_aspect_h_over_w:
+        return None
+    return x, y, w, h

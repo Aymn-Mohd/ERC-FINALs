@@ -8,7 +8,7 @@
 # Logs go under src/avaa_solution/logs/ (bind-mounted to the host), so they
 # survive container restarts. /tmp/avaa_logs was easy to forget to mkdir and
 # vanished with the container.
-set -euo pipefail
+set -eo pipefail
 
 WS="${WS:-/opt/erc_ws}"
 # Prefer the sourced install; fall back to the workspace install.
@@ -16,6 +16,7 @@ if [ -f "$WS/install/setup.bash" ]; then
   # shellcheck disable=SC1091
   source "$WS/install/setup.bash"
 fi
+set -u
 
 LOGDIR="${LOGDIR:-$WS/src/avaa_solution/logs}"
 mkdir -p "$LOGDIR"

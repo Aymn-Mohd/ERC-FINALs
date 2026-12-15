@@ -78,6 +78,36 @@ def generate_launch_description():
     grasp_fix_wanted = (
         os.environ.get('ERC_GRASP_FIX', '').lower() in ('1', 'true', 'yes'))
 
+    # ── The book layout, decided here because two things need it ──
+    #
+    # It used to be chosen inside the spawn loop further down, and was lifted out when
+    # the detachable joints needed the names before the robot description was built.
+    # Those joints are gone; the layout stays here because having it in one place is
+    # better than having it buried in a spawn loop.
+    book_layout = []
+    for col in range(NUM_COLUMNS):
+        colours_this_column = list(BOOK_COLOURS.keys())
+        random.shuffle(colours_this_column)
+        for i, row in enumerate(ACTIVE_ROWS):
+            colour_name = colours_this_column[i]
+            book_layout.append((col, row, colour_name,
+                                f'book_col_{col + 1}_row_{row + 1}_{colour_name}'))
+
+    # The detachable joints that used to be injected here are gone.
+    #
+    # They worked -- they welded twenty books to a fingertip firmly enough to hold the
+    # whole robot still -- but DetachableJoint attaches itself as soon as it finds its
+    # child, so every book had to be released at spawn, and even released the twenty
+    # plugins left the base barely able to turn: quaternion z moved 0.04 degrees in ten
+    # seconds during a search that should sweep several revolutions. Four runs failed in
+    # the search with them in and none without.
+    #
+    # scripts/sim_grasp_fix.py now holds a grasped book by setting its pose to follow
+    # the gripper, which adds nothing to the physics at all. See its docstring for the
+    # measurement that made that possible: set_pose on a BOOK is free, and the warning
+    # in STATE.md about it costing the real-time factor was measured teleporting the
+    # robot.
+
     # ── Gazebo Harmonic ──
     # GUI when headless:=false (default), server-only when headless:=true.
     # Headless mode: unset DISPLAY to force ogre2 onto the surfaceless EGL path
@@ -199,7 +229,31 @@ def generate_launch_description():
 
     # ── Controllers ──
     def spawner(name, params=None):
-        args = [name, '-c', '/controller_manager']
+        # --controller-manager-timeout, and it is not a nicety.
+        #
+        # Two timeouts, because the failure used both. The spawner waits for
+        # /controller_manager to exist, then CALLS its services, and each of those
+        # defaults to 10 s with three attempts. These fire on a fixed 8 s timer after
+        # Gazebo starts, and on a loaded machine the manager exists but is not
+        # answering yet, so all seven spawners exhaust their retries and die:
+        #
+        #     RuntimeError: Could not successfully call service
+        #     /controller_manager/list_controllers after 3 attempts
+        #
+        # The launch does not stop. It carries on with NO controllers at all, which
+        # means no /joint_states, no arm, no head, and a colour camera that never
+        # publishes a frame. Gazebo reports a healthy real-time factor throughout, and
+        # 'sim status' called it running. From the outside it looks exactly like broken
+        # perception, and it cost most of a day on 2026-09-04 to tell apart -- a
+        # standalone perception node logging nothing while the base swept a full circle
+        # hunting for a marker it had no camera to see.
+        #
+        # 120 s costs nothing when the manager is ready quickly, because the spawner
+        # returns as soon as the service appears. It only ever spends the time that
+        # would otherwise have been spent failing.
+        args = [name, '-c', '/controller_manager',
+                '--controller-manager-timeout', '120',
+                '--service-call-timeout', '60']
         if params:
             args += ['--param-file', params]
         return Node(package='controller_manager', executable='spawner',
@@ -225,8 +279,18 @@ def generate_launch_description():
              output='screen'),
     ])
 
-    # Simulation-only support for the passive mimic-joint gripper. It is opt-in
-    # and deliberately launched from bringup, not from the competition solution.
+    # ── Simulation grasp fix ──
+    #
+    # Not part of the solution, and launched from here rather than from
+    # avaa_solution/solution.launch.py so it is obvious which side of the line it sits
+    # on. Phase 2 drops it by not launching it; nothing in the solution changes.
+    #
+    # See scripts/sim_grasp_fix.py for why a simulated grasp needs help at all: the
+    # gripper is position-commanded through a passive four-bar of mimic joints, so a
+    # book between the pads has nothing to push back against.
+    #
+    # After the books at 5 s, because it reads their poses.
+    # Before the books at 5 s, so it is already sweeping when they arrive welded.
     grasp_fix = TimerAction(period=3.0, actions=([
         Node(package='erc_bringup', executable='sim_grasp_fix.py',
              parameters=[{'use_sim_time': True}],
@@ -238,7 +302,8 @@ def generate_launch_description():
     with open(book_sdf_path, 'r') as f:
         book_sdf_template = f.read()
 
-    # One substituted temp file per colour (identical books share SDF)
+    # One substituted temp file per colour. Books of the same colour are identical, so
+    # nothing here needs to tell them apart.
     tmp_book_paths = {}
     for colour_name, rgba in BOOK_COLOURS.items():
         coloured_sdf = book_sdf_template.replace('BOOK_COLOUR_PLACEHOLDER', rgba)
@@ -249,29 +314,23 @@ def generate_launch_description():
 
     # ── Spawn books ──
     book_spawn_nodes = []
-    for col in range(NUM_COLUMNS):
-        colours_this_column = list(BOOK_COLOURS.keys())
-        random.shuffle(colours_this_column)
+    for col, row, colour_name, book_name in book_layout:
+        tmp_path = tmp_book_paths[colour_name]
 
-        for i, row in enumerate(ACTIVE_ROWS):
-            colour_name = colours_this_column[i]
-            tmp_path = tmp_book_paths[colour_name]
-            book_name = f'book_col_{col + 1}_row_{row + 1}_{colour_name}'
+        y = SHELF_Y + COLUMN_Y_OFFSETS[col] + random.uniform(-COLUMN_JITTER_RANGE, COLUMN_JITTER_RANGE)
+        z = SHELF_Z + ROW_FLOOR_Z_OFFSETS[row]
+        x = SHELF_X - 0.1
 
-            y = SHELF_Y + COLUMN_Y_OFFSETS[col] + random.uniform(-COLUMN_JITTER_RANGE, COLUMN_JITTER_RANGE)
-            z = SHELF_Z + ROW_FLOOR_Z_OFFSETS[row]
-            x = SHELF_X - 0.1
-
-            book_spawn_nodes.append(
-                Node(package='ros_gz_sim', executable='create',
-                    arguments=[
-                        '-file', tmp_path,
-                        '-name', book_name,
-                        '-x', str(x), '-y', str(y), '-z', str(z),
-                        '-R', '0', '-P', str(ROTATE_90_DEGREES_RAD), '-Y', '0',
-                    ],
-                    output='screen')
-            )
+        book_spawn_nodes.append(
+            Node(package='ros_gz_sim', executable='create',
+                arguments=[
+                    '-file', tmp_path,
+                    '-name', book_name,
+                    '-x', str(x), '-y', str(y), '-z', str(z),
+                    '-R', '0', '-P', str(ROTATE_90_DEGREES_RAD), '-Y', '0',
+                ],
+                output='screen')
+        )
 
     spawn_books = TimerAction(period=5.0, actions=book_spawn_nodes)
 
@@ -340,5 +399,6 @@ def generate_launch_description():
                                           '/head_front_camera/depth/points)'),
         gazebo_gui, gazebo_headless,
         rsp, bridge, head_camera_bridge, contact_bridge, spawn_tiago_pro, controllers, gripper_clamp,
-        grasp_fix, spawn_books, spawn_number_markers, *depth_cloud_actions,
+        grasp_fix,
+        spawn_books, spawn_number_markers, *depth_cloud_actions,
     ])

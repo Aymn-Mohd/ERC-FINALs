@@ -46,7 +46,7 @@ from moveit_msgs.srv import (ApplyPlanningScene, GetCartesianPath,
                              GetStateValidity)
 from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.executors import MultiThreadedExecutor
 from builtin_interfaces.msg import Duration
 from shape_msgs.msg import SolidPrimitive
 from trajectory_msgs.msg import JointTrajectoryPoint
@@ -87,7 +87,17 @@ class MoveItClient:
     """Synchronous access to move_group, on its own node and thread."""
 
     def __init__(self, name: str = "avaa_moveit_client", use_sim_time: bool = True):
-        self.node = rclpy.create_node(name)
+        # use_global_arguments=False, or this node is not called ``name`` at all.
+        #
+        # Every node in the launch file is started with --ros-args -r __node:=<name>,
+        # and a remap on the command line applies to EVERY node created in the process,
+        # not just the first. So this one was renamed to match the controller that owns
+        # it: two nodes called avaa_deliver in one process, both with rosout publishers,
+        # both being spun. ROS says so at startup and it is easy to read past --
+        # "Publisher already registered for provided node name" -- and then the delivery
+        # controller died with SIGSEGV in the executor thread the moment it finished
+        # connecting to move_group, taking the whole launch down with it.
+        self.node = rclpy.create_node(name, use_global_arguments=False)
         self.node.set_parameters([
             rclpy.parameter.Parameter(
                 "use_sim_time", rclpy.Parameter.Type.BOOL, use_sim_time)
@@ -121,20 +131,11 @@ class MoveItClient:
         # One caller at a time, so two states can never have goals in flight together.
         self._lock = threading.Lock()
         self.last_failure = ""
+        self.last_contacts = []
         self._executor = MultiThreadedExecutor(num_threads=4)
         self._executor.add_node(self.node)
-        self._thread = threading.Thread(target=self._spin, daemon=True)
+        self._thread = threading.Thread(target=self._executor.spin, daemon=True)
         self._thread.start()
-
-    def _spin(self) -> None:
-        """Background spin; exit quietly when launch / Ctrl-C tears the context down."""
-        try:
-            self._executor.spin()
-        except ExternalShutdownException:
-            pass
-        except Exception:  # noqa: BLE001 - wait-set errors after rcl_shutdown
-            if rclpy.ok():
-                raise
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -146,16 +147,8 @@ class MoveItClient:
                 and self.validity.wait_for_service(timeout_sec=timeout))
 
     def shutdown(self) -> None:
-        try:
-            self._executor.shutdown()
-        except Exception:  # noqa: BLE001
-            pass
-        if self._thread.is_alive():
-            self._thread.join(timeout=2.0)
-        try:
-            self.node.destroy_node()
-        except Exception:  # noqa: BLE001
-            pass
+        self._executor.shutdown()
+        self.node.destroy_node()
 
     # ------------------------------------------------------------------ the scene
 
@@ -227,7 +220,33 @@ class MoveItClient:
         request.robot_state = state
         request.group_name = group
         result = self._wait(self.validity.call_async(request), timeout=10.0)
-        return None if result is None else bool(result.valid)
+        if result is None:
+            self.last_contacts = []
+            return None
+        # Keep what it collided WITH, not merely that it did.
+        #
+        # "none of 12 postures is even collision free" is a report with no next step in
+        # it. The service already says which two bodies touched and it was being thrown
+        # away, so a day went into narrowing down by elimination -- is it the arm, the
+        # distance, the shelf, the driving posture -- what one line of the answer would
+        # have named. It is nearly always the OTHER arm: left where it spawns,
+        # gripper_right_base_link sits at x=+0.86 in base_link, which at a 0.68 m
+        # standoff is 0.18 m inside the shelf.
+        self.last_contacts = [
+            "%s/%s" % (c.contact_body_1, c.contact_body_2)
+            for c in getattr(result, "contacts", [])]
+        return bool(result.valid)
+
+    def why_invalid(self) -> str:
+        """Name what the last state_valid call collided with, for a log line."""
+        contacts = getattr(self, "last_contacts", [])
+        if not contacts:
+            return "no contact reported"
+        unique = []
+        for pair in contacts:
+            if pair not in unique:
+                unique.append(pair)
+        return ", ".join(unique[:3])
 
     # ------------------------------------------------------------------ motion
 

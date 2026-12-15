@@ -15,13 +15,18 @@ carry the marker "2" on this run. Nothing about position may be hardcoded.
 
 Nodes are kept separate rather than combined into one process: the Phase 1 rubric marks
 modularity explicitly, and it means perception can be run and debugged on its own.
+
+The order they run in is not encoded here. Every controller starts when the mission node
+publishes its phase, so the sequence lives in one readable state machine rather than
+being implied by five nodes each guessing when its turn has come.
 """
 
 import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, LogInfo
+from launch.actions import (DeclareLaunchArgument, IncludeLaunchDescription,
+                            LogInfo)
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -76,17 +81,6 @@ def generate_launch_description() -> LaunchDescription:
     # silently gets nothing.
     sim_time = {"use_sim_time": True}
 
-    moveit = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            os.path.join(
-                get_package_share_directory("avaa_solution"),
-                "launch",
-                "moveit.launch.py",
-            )
-        ),
-        launch_arguments={"use_sim_time": "true"}.items(),
-    )
-
     perception = Node(
         package="avaa_solution",
         executable="perception",
@@ -100,24 +94,15 @@ def generate_launch_description() -> LaunchDescription:
         }],
     )
 
-    # return_to_bin must be false while grasping: after VERIFY the approach would
-    # otherwise drive to the bin and take the book point with it, leaving grasp in IDLE.
     approach = Node(
         package="avaa_solution",
         executable="approach",
         name="avaa_approach",
         output="screen",
         emulate_tty=True,
+        # This preserved approach node can also return to the bin. The src3 mission and
+        # delivery nodes own that handoff now, so approach must stop at the shelf.
         parameters=[sim_time, {"return_to_bin": False}],
-    )
-
-    grasp = Node(
-        package="avaa_solution",
-        executable="grasp",
-        name="avaa_grasp",
-        output="screen",
-        emulate_tty=True,
-        parameters=[sim_time],
     )
 
     mission = Node(
@@ -132,6 +117,45 @@ def generate_launch_description() -> LaunchDescription:
         }],
     )
 
+    # move_group, from this package's own configuration. There is no SRDF in the
+    # competition image, so there is no MoveIt config package to depend on; the launch
+    # that assembles one is included here rather than left to be started by hand,
+    # because the grasp cannot plan without it and a scored run gets one attempt.
+    moveit = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(os.path.join(
+            get_package_share_directory("avaa_solution"), "launch",
+            "moveit.launch.py")))
+
+    # The arm controllers wait to be told it is their turn. Perception publishes a row
+    # and a book point as soon as the book is in frame, which is several metres out
+    # while the base is still driving, and both of these start on exactly that.
+    grasp = Node(
+        package="avaa_solution",
+        executable="grasp",
+        name="avaa_grasp",
+        output="screen",
+        emulate_tty=True,
+        # trust_finger_span off, because this launch only ever runs in the simulator --
+        # use_sim_time is hardcoded above -- and there the finger span says nothing. The
+        # fingers are position-driven through a mimic linkage and close to about 27 mm
+        # THROUGH a 30 mm book whether it is held or not. With the check on, every grasp
+        # in a scored run was declared "closed on nothing" and abandoned before the lift:
+        # measured 2026-09-10, the first perception-driven run since the row heights were
+        # fixed ended "clamping -> failed" on exactly that line. The arena tests never saw
+        # it because they all started grasp_node by hand with the flag already off.
+        # grasp_node falls back to its geometric check, which has something to measure.
+        parameters=[sim_time, {"start_phase": "grasp", "trust_finger_span": False}],
+    )
+
+    deliver = Node(
+        package="avaa_solution",
+        executable="deliver",
+        name="avaa_deliver",
+        output="screen",
+        emulate_tty=True,
+        parameters=[sim_time, {"start_phase": "deliver"}],
+    )
+
     return LaunchDescription([
         declare_column,
         declare_colour,
@@ -144,5 +168,6 @@ def generate_launch_description() -> LaunchDescription:
         perception,
         approach,
         grasp,
+        deliver,
         mission,
     ])

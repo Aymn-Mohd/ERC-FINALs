@@ -125,13 +125,20 @@ SENSOR_QOS = QoSProfile(
 # Collision-free src1 driving tuck. The torso must move with the arms; these arm
 # angles alone at torso zero place wrist links inside base_link.
 TUCK_POSE = [0.36, -1.83, 0.47, -2.35, 0.0, -1.2, 0.0]
+# The grasp posture search imports this directly and verifies the right arm reached it
+# before planning. Keep the collision-checked src3 value while preserving this node's
+# newer approach state machine.
 RIGHT_TUCK = RIGHT_TUCK_POSE = [
-    -0.36, -1.83, -0.47, -2.35, 0.0, -1.2, 0.0]
+    -0.7194, -2.2867, -0.5064, 0.5221, 2.3399, 1.0503, 1.9772]
 TUCK_TORSO = 0.10
 
 
 def wrap_angle(a: float) -> float:
     return math.atan2(math.sin(a), math.cos(a))
+
+
+# Compatibility name used by the src3 grasp controller.
+_wrap = wrap_angle
 
 
 def yaw_from_quat(q) -> float:

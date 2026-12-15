@@ -8,27 +8,22 @@ the corner of the book without touching it.
 """
 
 import math
-import os
 
 import numpy as np
 
 import pytest
 
-from avaa_solution.kinematics.arm_chain import DEFAULT_URDF, ArmChain, _angle_between
-
-pytestmark = pytest.mark.skipif(
-    not os.path.exists(DEFAULT_URDF), reason="robot URDF not present"
-)
+from avaa_solution.kinematics.arm_chain import ArmChain, _angle_between
 
 APPROACH = [1.0, 0.0, 0.0]
 CLOSING = [0.0, 1.0, 0.0]
 
 # Directly in front, one target per shelf row, at the depth a grasp actually reaches to.
 ROW_TARGETS = [
-    [0.836, 0.020, 1.501],
-    [0.836, 0.020, 1.171],
-    [0.836, 0.020, 0.841],
-    [0.836, 0.020, 0.511],
+    [0.836, 0.020, 1.5008],
+    [0.836, 0.020, 1.061],
+    [0.836, 0.020, 0.731],
+    [0.836, 0.020, 0.401],
 ]
 
 

@@ -31,7 +31,9 @@ from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import Float32, Int32
 from tf2_ros import Buffer, TransformListener
 
+from avaa_solution import arena
 from avaa_solution.vision import depth_locator as dl
+from avaa_solution.vision import shelf_plane as sp
 from vision_msgs.msg import (
     BoundingBox2D,
     Detection2D,
@@ -52,6 +54,9 @@ TOPIC_TARGET_COLUMN = "/avaa/perception/target_column"
 TOPIC_TARGET_COLUMN_X = "/avaa/perception/target_column_x"
 TOPIC_BIN_X = "/avaa/perception/bin_x"
 TOPIC_TARGET_BOOK_POINT = "/avaa/perception/target_book_point"
+TOPIC_BIN_POINT = "/avaa/perception/bin_point"
+TOPIC_SHELF_COLUMN = "/avaa/perception/shelf_column"
+TOPIC_SHELF_YAW = "/avaa/perception/shelf_yaw"
 
 # Where the grasp controller wants the book expressed.
 GRASP_FRAME = "base_link"
@@ -66,7 +71,8 @@ GRASP_FRAME = "base_link"
 # ASSUMPTION: the bias comes from the bounding box sitting high on the visible face of a
 # book whose lower edge is occluded by the shelf lip. It is treated as a constant here
 # because it does not need to be better than half a row to do this job.
-ROW_HEIGHTS_BASE = [1.391, 1.061, 0.731, 0.401]
+ROW_HEIGHTS_BASE = list(arena.ROW_HEIGHTS_BASE)
+BIN_RIM_BASE_Z = arena.BIN_RIM_BASE_Z
 DEPTH_HEIGHT_BIAS = 0.152
 
 # The camera publishes best-effort; a reliable subscriber receives nothing at all.
@@ -114,6 +120,8 @@ class PerceptionNode(Node):
         self.locked_book_x: Optional[float] = None
         # Confident row readings, voted on before anything is latched. See _publish_row.
         self.row_votes = deque(maxlen=15)
+        self.shelf_orders = Counter()
+        self.shelf_column: Optional[int] = None
         self.started_at = None
         self.row_majority = 0.7
 
@@ -140,6 +148,10 @@ class PerceptionNode(Node):
         self.create_subscription(CameraInfo, TOPIC_DEPTH_INFO, self._on_info, SENSOR_QOS)
         self.pub_book_point = self.create_publisher(
             PointStamped, TOPIC_TARGET_BOOK_POINT, 10)
+        self.pub_bin_point = self.create_publisher(PointStamped, TOPIC_BIN_POINT, 10)
+        self.pub_shelf_column = self.create_publisher(
+            Int32, TOPIC_SHELF_COLUMN, 10)
+        self.pub_shelf_yaw = self.create_publisher(Float32, TOPIC_SHELF_YAW, 10)
         self.pub_detections = self.create_publisher(Detection2DArray, TOPIC_DETECTIONS, 10)
         self.pub_row = self.create_publisher(Int32, TOPIC_TARGET_ROW, 10)
         self.pub_column = self.create_publisher(Int32, TOPIC_TARGET_COLUMN, 10)
@@ -340,6 +352,71 @@ class PerceptionNode(Node):
         self.pub_book_point.publish(msg)
         self._cross_check_row(point)
 
+    def _publish_bin_point(self, frame) -> None:
+        """Publish the wide red collection bin in base_link for delivery."""
+        bbox = bnd.find_bin_bbox(frame)
+        if (bbox is None or self.depth_image is None or self.intrinsics is None
+                or not self.depth_frame):
+            return
+        point_optical = dl.locate(bbox, self.depth_image, self.intrinsics)
+        if point_optical is None:
+            return
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                GRASP_FRAME, self.depth_frame, rclpy.time.Time())
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warn(
+                f"no transform {self.depth_frame} -> {GRASP_FRAME} for the bin: {exc}",
+                throttle_duration_sec=5.0)
+            return
+        point = dl.transform_point(
+            point_optical, tf.transform.rotation, tf.transform.translation)
+        msg = PointStamped()
+        msg.header.frame_id = GRASP_FRAME
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.point.x = float(point[0])
+        msg.point.y = float(point[1])
+        msg.point.z = float(BIN_RIM_BASE_Z)
+        self.pub_bin_point.publish(msg)
+
+    def _publish_shelf_column(self, markers: List[mr.Marker]) -> None:
+        """Vote on the full left-to-right marker order and publish a shelf column."""
+        confident = [m for m in markers if m.confident]
+        if len(confident) == 5:
+            order = tuple(m.digit for m in confident)
+            if sorted(order) == [1, 2, 3, 4, 5]:
+                self.shelf_orders[order] += 1
+                winner, count = self.shelf_orders.most_common(1)[0]
+                if count >= 5 and self.target_digit in winner:
+                    self.shelf_column = winner.index(self.target_digit) + 1
+        if self.shelf_column is not None:
+            self.pub_shelf_column.publish(Int32(data=self.shelf_column))
+
+    def _publish_shelf_yaw(self) -> None:
+        """Publish the shelf plane's heading for the grasp base servo."""
+        if (self.depth_image is None or self.intrinsics is None
+                or not self.depth_frame or self.reported_row is None):
+            return
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                GRASP_FRAME, self.depth_frame, rclpy.time.Time()).transform
+        except Exception:  # noqa: BLE001
+            return
+        q, t = tf.rotation, tf.translation
+        xx, yy, zz = q.x * q.x, q.y * q.y, q.z * q.z
+        xy, xz, yz = q.x * q.y, q.x * q.z, q.y * q.z
+        wx, wy, wz = q.w * q.x, q.w * q.y, q.w * q.z
+        rotation = np.array([
+            [1 - 2 * (yy + zz), 2 * (xy - wz), 2 * (xz + wy)],
+            [2 * (xy + wz), 1 - 2 * (xx + zz), 2 * (yz - wx)],
+            [2 * (xz - wy), 2 * (yz + wx), 1 - 2 * (xx + yy)]])
+        result = sp.face_from_depth(
+            self.depth_image, self.intrinsics, rotation,
+            np.array([t.x, t.y, t.z]),
+            float(ROW_HEIGHTS_BASE[self.reported_row - 1]))
+        if result is not None:
+            self.pub_shelf_yaw.publish(Float32(data=float(result[1])))
+
     def _process(self) -> None:
         if self.latest_frame is None:
             return
@@ -352,10 +429,13 @@ class PerceptionNode(Node):
         bin_cx = bnd.find_bin_centre_x(frame)
         if bin_cx is not None and bnd.is_looking_at_bin(frame):
             self.pub_bin_x.publish(Float32(data=float(bin_cx)))
+        self._publish_bin_point(frame)
 
         try:
             books = bd.detect_books(frame)
             markers = sorted(mr.read_markers(frame), key=lambda m: m.cx)
+            self._publish_shelf_column(markers)
+            self._publish_shelf_yaw()
             # The markers define the columns. Falling back to gap clustering only when
             # none are visible, since that cannot identify a target column anyway.
             if markers:
